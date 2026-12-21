@@ -14,6 +14,7 @@ async function readFeed(key,ttl,parse,env){
 export default {async fetch(request,env,ctx){
   const path=new URL(request.url).pathname;
   if(path in assets) return new Response((path==='/live.js'?browserTraceConfig(env):'')+assets[path],{headers:{'Content-Type':path.endsWith('.js')?'text/javascript; charset=utf-8':'text/html; charset=utf-8'}});
+  if(path==='/api/qa' && request.method==='GET')return qaStatus(env);
   if(path==='/api/telemetry/forecast' && request.method==='POST'){
     const origin=request.headers.get('Origin');
     const ownOrigin=new URL(request.url).origin;
@@ -39,20 +40,48 @@ export default {async fetch(request,env,ctx){
        !Number.isFinite(output.exactScoreProbability)||
        output.home<0||output.home>100||output.away<0||output.away>100)
       return Response.json({error:'Invalid forecast telemetry fields'},{status:400});
+    const validationStart=Date.now();
     const evaluations=evaluateForecast(input,output);
+    const validationEnd=Date.now();
+    const supplied=data.timing;
+    const forecastTiming=supplied && Number.isFinite(supplied.start) && Number.isFinite(supplied.end) &&
+      supplied.end>=supplied.start && supplied.end-supplied.start<=60000 &&
+      Math.abs(validationStart-supplied.end)<=300000 ? {start:supplied.start,end:supplied.end} : null;
+    const timing={start:Math.min(forecastTiming?.start??validationStart,validationStart),end:Math.max(forecastTiming?.end??validationEnd,validationEnd)};
     const result=await exportForecastTrace(env,{
-      name:'GoalPulse browser forecast',input,output,
+      name:'GoalPulse browser forecast',input,output,timing,forecastTiming,
+      qaCase:Object.hasOwn(qaCases,data.qaCase)?data.qaCase:null,
       children:[
-        {name:'Forecast score consistency',kind:'guardrail',input:input.currentScore,output,
-          passed:evaluations.scoreConsistency},
-        {name:'Forecast probability validity',kind:'guardrail',input:output.exactScoreProbability,output,
-          passed:evaluations.probabilityValidity}
+        {name:'Forecast score consistency',kind:'guardrail',
+          input:{currentScore:{home:input.currentScore[0],away:input.currentScore[1]},predictedScore:{home:output.home,away:output.away}},
+          output:{passed:evaluations.scoreConsistency,rule:'Predicted scores must be integers at least as large as the current scores',reason:evaluations.scoreConsistency?'Prediction is consistent with the current score':'Prediction is below the current score or is invalid'},
+          passed:evaluations.scoreConsistency,timing:{start:validationStart,end:validationEnd}},
+        {name:'Forecast probability validity',kind:'guardrail',
+          input:{exactScoreProbability:output.exactScoreProbability,unit:'fraction',allowedRange:[0,1]},
+          output:{passed:evaluations.probabilityValidity,rule:'Probability must be a finite number between 0 and 1',reason:evaluations.probabilityValidity?'Probability is within range':'Probability is outside the allowed range'},
+          passed:evaluations.probabilityValidity,timing:{start:validationStart,end:validationEnd}}
       ]
     });
-    return Response.json({...result,evaluations},{status:result.exported?200:502,headers:{'Cache-Control':'no-store'}});
+    const qaCase=Object.hasOwn(qaCases,data.qaCase)?data.qaCase:null;
+    const expected=qaCase?qaCases[qaCase]:null;
+    const evidence={at:Date.now(),sourceCommit:typeof SOURCE_COMMIT==='undefined'?'development':SOURCE_COMMIT,
+      input,output,evaluations,qaCase,expected,
+      checksMatchExpected:expected?Object.keys(expected).every(k=>evaluations[k]===expected[k]):null,
+      forecastDurationMs:forecastTiming?forecastTiming.end-forecastTiming.start:null,
+      timingSource:forecastTiming?'browser-reported':'server-validation',...result,evalsVerified:false};
+    const evidenceSaved=await saveTelemetryEvidence(env,evidence);
+    return Response.json({...evidence,evidenceSaved},{status:result.exported?200:502,headers:{'Cache-Control':'no-store'}});
   }
   if(/^\/api\/audit\/[A-Za-z0-9]{6,12}$/.test(path)&&request.method==='POST'){
-   try{return await audit(env?.BUCKET,path.split('/').pop())}catch{return Response.json({error:'Forecast archive unavailable'},{status:503})}
+   try{
+    const events=[],start=Date.now(),id=path.split('/').pop();
+    const response=await audit(env?.BUCKET,id,env,events);
+    if(events.length){
+     const send=exportForecastTrace(env,{name:'GoalPulse forecast audit',input:{fixture:id},output:{events:events.length},children:events,timing:{start,end:Date.now()},timingSource:'server-archive'},{background:true});
+     if(ctx?.waitUntil)ctx.waitUntil(send);else await send;
+    }
+    return response;
+   }catch{return Response.json({error:'Forecast archive unavailable'},{status:503})}
   }
   if(/^\/api\/stats\/[A-Za-z0-9]{6,12}$/.test(path)){
    try{
@@ -70,9 +99,19 @@ export default {async fetch(request,env,ctx){
    const after=new URL(request.url).searchParams.get('after')||'';
    if(!/^[a-zA-Z0-9]{0,12}$/.test(after))return Response.json({error:'Invalid cursor'},{status:400});
    try{
-    const result=await sweep(env?.BUCKET,after);
-    ctx.waitUntil(exportForecastTrace(env,{name:'GoalPulse forecast collection',children:result.results.map(row=>({name:row.comparison?'Compare forecast with final score':'Process fixture',input:{fixture:row.id},output:{status:row.status,...row.comparison}}))}));
-    return Response.json(result,{headers:{'Cache-Control':'no-store'}})}
+    const events=[],start=Date.now();
+    const result=await sweep(env?.BUCKET,after,env,events);
+    const summary=result.results.reduce((counts,row)=>(counts[row.status]=(counts[row.status]||0)+1,counts),{});
+    // A collector problem must not turn a successful archival operation into a failure.
+    let telemetry;
+    try{
+     telemetry=await exportForecastTrace(env,{name:'GoalPulse forecast collection',input:{after,fixtureCount:result.results.length},
+      output:{statuses:summary,next:result.next,feedTotal:result.total},timing:{start,end:Date.now()},timingSource:'server-collection',
+      children:[...events,...result.results.map(row=>({name:row.comparison?'Compare forecast with final score':'Process fixture',input:{fixture:row.id},output:{status:row.status,...row.comparison}}))]},{background:true});
+    }catch{telemetry={exported:false,error:'Telemetry export unavailable'}}
+    const pending=retryQueuedTraces(env);
+    if(ctx?.waitUntil)ctx.waitUntil(pending);else await pending;
+    return Response.json({...result,telemetry},{headers:{'Cache-Control':'no-store'}})}
    catch{return Response.json({error:'Collection unavailable'},{status:503})}
   }
   let key,parse,ttl;
@@ -90,7 +129,13 @@ export default {async fetch(request,env,ctx){
     return Response.json({...fresh,data:await archivedForm(env.BUCKET,match,fresh.data)},{headers:{'Cache-Control':'no-store'}});
    }
    if(key==='f_1_0_0_en_1'&&env?.BUCKET&&ctx&&Date.now()-lastReconcile>60000){
-    lastReconcile=Date.now();ctx.waitUntil(reconcile(env.BUCKET,fresh.data));
+    lastReconcile=Date.now();
+    ctx.waitUntil((async()=>{
+     const events=[],start=Date.now();
+     await reconcile(env.BUCKET,fresh.data,events);
+     if(events.length)await exportForecastTrace(env,{name:'GoalPulse automatic settlement',input:{fixtureCount:fresh.data.length},
+      output:{settled:events.length},children:events,timing:{start,end:Date.now()},timingSource:'server-settlement'},{background:true});
+    })());
    }
    return Response.json(project(fresh),{headers:{'Cache-Control':'no-store'}});}
   catch(e){
