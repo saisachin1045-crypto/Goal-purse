@@ -8,7 +8,8 @@ function pbVarint(value) {
 function pbBytes(field, bytes) {return [field * 8 + 2, ...pbVarint(bytes.length), ...bytes];}
 function pbText(field, value) {return pbBytes(field, utf8.encode(String(value)));}
 function pbAttribute(name, value) {
-  const inner = typeof value === 'boolean' ? [24, value ? 1 : 0] :
+  // AnyValue fields: 1 string, 2 bool, 3 int, 4 double. Bool is field 2, varint: tag 2*8+0 = 16.
+  const inner = typeof value === 'boolean' ? [16, value ? 1 : 0] :
     typeof value === 'number' && Number.isFinite(value) ? (() => {
       const b = new Uint8Array(8);
       new DataView(b.buffer).setFloat64(0, value, true); return [33, ...b];
