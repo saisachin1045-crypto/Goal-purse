@@ -43,24 +43,29 @@ async function recentReview(bucket,stage){
  const prior=cases.slice(0,-5).filter(x=>x.settled&&x.settled<before).slice(-10);
  return assessCases(prior.length===10?[...prior,...test]:cases.slice(-15));
 }
-async function finishRecord(bucket,record,m){
+async function finishRecord(bucket,record,m,events=[]){
  if(m.stage!=='Finished'||m.status!=='finished'||m.hg==null||m.ag==null||m.hg<record.startScore[0]||m.ag<record.startScore[1])return;
  const final=[m.hg,m.ag];
  const example={vector:record.vector,final,startScore:record.startScore,baseLeft:record.baseLeft};
  const done={...record,settledAt:Date.now(),final,breakScore:[m.breakHome,m.breakAway]};
- // Stable keys make repeated or concurrent settlement idempotent.
- await bucket.put('done/'+m.id,JSON.stringify(done));
- await bucket.put('samples/'+String(9999999999-m.start).padStart(10,'0')+'/'+m.id,'',{customMetadata:{example:JSON.stringify(example)}});
- await addReviewCase(bucket,done,m.start);
+ // The conditional write makes concurrent settlement first-writer-wins. Only
+ // that writer may add learning samples or emit a settlement event.
+ const inserted=await bucket.put('done/'+m.id,JSON.stringify(done),{onlyIf:{etagDoesNotMatch:'*'}});
+ const settled=inserted?done:await readObject(bucket,'done/'+m.id);
+ if(inserted){
+  await bucket.put('samples/'+String(9999999999-m.start).padStart(10,'0')+'/'+m.id,'',{customMetadata:{example:JSON.stringify(example)}});
+  await addReviewCase(bucket,done,m.start);
+  events.push({name:'Settle archived forecast',input:{fixture:m.id,forecastAt:record.at,prediction:record.prediction},output:forecastResultComparison(done)});
+ }
  await bucket.delete('open/'+m.id);
- return done;
+ return settled;
 }
-async function reconcile(bucket,rows){
+async function reconcile(bucket,rows,events=[]){
  const matches=new Map(rows.filter(m=>m.status==='finished'&&m.stage==='Finished').map(m=>[m.id,m]));
  let cursor;
  do{
   const page=await bucket.list({prefix:'open/',cursor,limit:500});
-  for(const item of page.objects){const m=matches.get(item.key.slice(5));if(m){const record=await readObject(bucket,item.key);if(record)await finishRecord(bucket,record,m)}}
+  for(const item of page.objects){const m=matches.get(item.key.slice(5));if(m){const record=await readObject(bucket,item.key);if(record)await finishRecord(bucket,record,m,events)}}
   cursor=page.truncated?page.cursor:undefined;
  }while(cursor)
 }
@@ -104,15 +109,15 @@ function comparableScore(home,away,examples,baseline){
  }
  return {score:best,games:observations.length};
 }
-async function audit(bucket,id){
+async function audit(bucket,id,env,events=[]){
  if(!bucket)return Response.json({error:'Forecast storage unavailable'},{status:503});
  const done=await readObject(bucket,'done/'+id);
  if(done)return auditedResponse(bucket,done);
  let record=await readObject(bucket,'open/'+id);
- const feed=await readFeed('f_1_0_0_en_1',2000,fixtures);
+ const feed=await readFeed('f_1_0_0_en_1',2000,fixtures,env);
  const m=feed.data.find(g=>g.id===id);
  if(record&&(!m||!['First half','Half-time','Second half'].includes(m.stage))){
-  if(m)record=await finishRecord(bucket,record,m)||record;
+  if(m)record=await finishRecord(bucket,record,m,events)||record;
   return auditedResponse(bucket,record);
  }
  if(!m||!['Scheduled','First half','Half-time','Second half'].includes(m.stage)||(m.status==='upcoming'&&m.start*1000<=feed.at))return Response.json(null,{headers:auditHeaders});
@@ -122,7 +127,7 @@ async function audit(bucket,id){
  if(h==null||a==null||n>=90)return Response.json(record,{headers:auditHeaders});
  const key='checks/'+id+'/'+m.stage+'-'+Math.floor(n/5);
  if(record){const prior=await readObject(bucket,key);if(prior)return Response.json({...record,currentReview:prior.review,currentInputs:prior},{headers:auditHeaders})}
- const history=await readFeed('df_hh_1_'+id,1800000,previous);
+ const history=await readFeed('df_hh_1_'+id,1800000,previous,env);
  const rates=matchRates(m,await archivedForm(bucket,m,history.data));if(!rates)return Response.json(record,{headers:auditHeaders});
  const league=await leagueBaseline(m);
  const blended=blendLeague(rates,league);
@@ -132,7 +137,7 @@ async function audit(bucket,id){
  const share=halfShare(feed.data,m).share,left=splitForecast({...m,hg:h,ag:a},n,...rates,share).left;
  let stats=null;
  if(!pre)try{
-  const measured=await readFeed('df_st_1_'+id,15000,matchStats);
+  const measured=await readFeed('df_st_1_'+id,15000,matchStats,env);
   stats={...measured,id,score:[h,a],stage:m.stage};
  }catch{}
  const live=liveRates(blended.map((v,i)=>v*learned.factors[i]),stats,{...m,hg:h,ag:a},n);
@@ -141,12 +146,21 @@ async function audit(bucket,id){
  const best=scoreForecast(h,a,...adjusted,90*(1-left)).scores[0];
  const split=splitForecast({...m,hg:h,ag:a},n,...adjusted,share);
  const periods=scoreScenario(split,best);
- const check={review,league,factors:learned.factors,minute:n,stage:m.stage,startScore:[h,a],periods,remaining:best.home+best.away-h-a,at:feed.at};
- await bucket.put(key,JSON.stringify(check),{onlyIf:{etagDoesNotMatch:'*'},customMetadata:{check:JSON.stringify(check)}});
+ const check={review,league,factors:learned.factors,minute:n,stage:m.stage,startScore:[h,a],periods,remaining:best.home+best.away-h-a,at:feed.at,prediction:[best.home,best.away],exactScoreProbability:best.probability};
+ const savedCheck=await bucket.put(key,JSON.stringify(check),{onlyIf:{etagDoesNotMatch:'*'},customMetadata:{check:JSON.stringify(check)}});
+ if(savedCheck){
+  const input={fixture:id,stage:m.stage,minute:n,currentScore:[h,a],forecastAt:feed.at};
+  const output={home:best.home,away:best.away,exactScoreProbability:best.probability,periods};
+  const evaluations=evaluateForecast(input,output);
+  events.push({name:'Save forecast checkpoint',input,output:{...output,evaluations}});
+  events.push({name:'Forecast score consistency',kind:'guardrail',passed:evaluations.scoreConsistency,input,output:{passed:evaluations.scoreConsistency,predictedScore:[best.home,best.away]}});
+  events.push({name:'Forecast probability validity',kind:'guardrail',passed:evaluations.probabilityValidity,input:{fixture:id,probability:best.probability},output:{passed:evaluations.probabilityValidity}});
+ }
  if(record)return Response.json({...record,currentReview:review,currentInputs:check},{headers:auditHeaders});
- record={id,review,referenceLeft:live.rates.map(v=>v*left),...(pre?{lowScoreV1:lowScorePick(...adjusted),comparableV1:comparableScore(...adjusted,examples,[best.home,best.away])}:{}),liveUsed:live.used,stats,at:feed.at,minute:n,stage:m.stage,startScore:[h,a],prediction:[best.home,best.away],vector,league,baseLeft:blended.map(v=>v*left),...learned};
+ record={id,review,referenceLeft:live.rates.map(v=>v*left),...(pre?{lowScoreV1:lowScorePick(...adjusted),comparableV1:comparableScore(...adjusted,examples,[best.home,best.away])}:{}),liveUsed:live.used,stats,at:feed.at,minute:n,stage:m.stage,startScore:[h,a],prediction:[best.home,best.away],exactScoreProbability:best.probability,vector,league,baseLeft:blended.map(v=>v*left),...learned};
  const inserted=await bucket.put('open/'+id,JSON.stringify(record),{onlyIf:{etagDoesNotMatch:'*'}});
- if(!inserted)record=await readObject(bucket,'done/'+id)||await readObject(bucket,'open/'+id);
+ if(inserted)events.push({name:'Lock original forecast',input:{fixture:id,stage:m.stage,minute:n,currentScore:[h,a],forecastAt:feed.at},output:{prediction:record.prediction,exactScoreProbability:best.probability}});
+ else record=await readObject(bucket,'done/'+id)||await readObject(bucket,'open/'+id);
  return Response.json(record,{headers:auditHeaders});
 }
 
@@ -232,9 +246,9 @@ function forecastResultComparison(record) {
   totalGoalsAbsoluteError: Math.abs(home+away-finalHome-finalAway)
  };
 }
-async function sweep(bucket,after){
+async function sweep(bucket,after,env,events=[]){
  if(!bucket)throw Error('Storage unavailable');
- const feed=await readFeed('f_1_0_0_en_1',2000,fixtures);
+ const feed=await readFeed('f_1_0_0_en_1',2000,fixtures,env);
  const rows=feed.data.filter(m=>m.id>after).sort((a,b)=>a.id.localeCompare(b.id,'en',{sensitivity:'variant'}));
  // Use the same ordinal order for selection and continuation.
  rows.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
@@ -245,13 +259,17 @@ async function sweep(bucket,after){
     await bucket.put('results/'+m.id,JSON.stringify(m));
     await indexResult(bucket,m);
     const record=await readObject(bucket,'open/'+m.id);
-    const settled=record ? await finishRecord(bucket,record,m) : await readObject(bucket,'done/'+m.id);
+    const settled=record ? await finishRecord(bucket,record,m,events) : await readObject(bucket,'done/'+m.id);
     const comparison=forecastResultComparison(settled);
     return {id:m.id,status:comparison?'graded':record?'awaiting regulation result':'result archived',
       ...(comparison?{comparison}:{})};
    }
-   const response=await audit(bucket,m.id),record=await response.json();
-   return {id:m.id,status:record?.prediction?'forecast saved':'insufficient data or unsupported stage'};
+   const fixtureEvents=[];
+   const response=await audit(bucket,m.id,env,fixtureEvents),record=await response.json();
+   events.push(...fixtureEvents);
+   const locked=fixtureEvents.some(e=>e.name==='Lock original forecast');
+   const checkpoint=fixtureEvents.some(e=>e.name==='Save forecast checkpoint');
+   return {id:m.id,status:locked?'forecast saved':checkpoint?'checkpoint saved':record?.prediction?'forecast already archived':'insufficient data or unsupported stage'};
   }catch{return {id:m.id,status:'retry next run'}}
  }));
  const result={at:Date.now(),total:feed.data.length,results,next:rows.length>batch.length?batch.at(-1).id:null};

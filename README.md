@@ -13,3 +13,13 @@ The route returns `exported`, `traceId`, `collectorAccepted`, `detectorsVerified
 Run `node scripts/test-telemetry.mjs`, `node scripts/build.mjs`, and `node scripts/validate-artifact.mjs` before publishing the generated `dist` directory to the existing Site. The test uses a mocked collector and deliberately invalid probability (1.2); it does not transmit a real trace.
 
 After publishing, open a fixture and inspect the browser console for `GoalPulse OTLP export accepted`. Confirm that the same trace ID appears in Neatlogs, with three spans (workflow, score consistency, probability validity). To test a failing evaluation against real Neatlogs, send a controlled QA fixture with probability 1.2 from an authorized same-origin context. Do not claim a detector ran until the Neatlogs UI shows the detector/eval result for that trace.
+
+Forecast input and output use the Neatlogs SDK attributes `input.value` and `output.value` on the root and validation spans. Earlier exports used unrecognized attribute names; existing ingested rows are not rewritten by this change.
+
+## Background telemetry and reliability
+
+The collection loop exports one receipt per batch with the processed fixture statuses, checkpoint and original-lock events, and settlement comparisons. A direct audit exports only newly saved checkpoint/lock or settlement events, not repeated archive reads. Automatic reconciliation emits settlement events. The model and immutable original archive are not rewritten. A trace failure never invalidates successfully saved forecasts.
+
+Transient network errors, 408/425/429 and 5xx responses are retried up to three attempts using the same encoded trace/span IDs. Exhausted transient failures are persisted under a separate R2 queue; later collection invocations retry pending packets with bounded exponential backoff and record final outcomes. Permanent/ambiguous responses are reported without blind retries. The private /qa dashboard shows recent background delivery receipts and queued counts; collector acceptance is not verification of Neatlogs UI indexing, detectors or Evals.
+
+Run all tests after building: `node scripts/build.mjs && for t in scripts/test-*.mjs; do node "$t" || exit 1; done && node scripts/validate-artifact.mjs`.
