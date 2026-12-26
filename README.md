@@ -20,6 +20,8 @@ Forecast input and output use the Neatlogs SDK attributes `input.value` and `out
 
 The collection loop exports one receipt per batch with the processed fixture statuses, checkpoint and original-lock events, and settlement comparisons. A direct audit exports only newly saved checkpoint/lock or settlement events, not repeated archive reads. Automatic reconciliation emits settlement events. The model and immutable original archive are not rewritten. A trace failure never invalidates successfully saved forecasts.
 
+Nearest-match learning accepts only samples whose outcomes were settled before the new forecast timestamp. New immutable locks record fixture identity, league, kickoff, model version, and parameters; settled learning samples record forecast, kickoff, and settlement timestamps. Legacy samples without settlement provenance are excluded from rate adjustment.
+
 Transient network errors, 408/425/429 and 5xx responses are retried up to three attempts using the same encoded trace/span IDs. Exhausted transient failures are persisted under a separate R2 queue; later collection invocations retry pending packets with bounded exponential backoff and record final outcomes. Permanent/ambiguous responses are reported without blind retries. The private /qa dashboard shows recent background delivery receipts and queued counts; collector acceptance is not verification of Neatlogs UI indexing, detectors or Evals.
 
 Run all tests after building: `node scripts/build.mjs && for t in scripts/test-*.mjs; do node "$t" || exit 1; done && node scripts/validate-artifact.mjs`.
