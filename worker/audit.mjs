@@ -10,7 +10,7 @@ async function addReviewCase(bucket,r,start){
  const actual=r.final.map((v,i)=>v-r.startScore[i]);
  const sample={expected,actual,hit:r.prediction.join()===r.final.join(),start,at:r.at,settled:r.settledAt??null};
  const key='review-v1/'+r.stage+'/'+String(9999999999-start).padStart(10,'0')+'/'+r.id;
- await bucket.put(key,'',{customMetadata:{sample:JSON.stringify(sample)}});
+ await bucket.put(key,'',{onlyIf:{etagDoesNotMatch:'*'},customMetadata:{sample:JSON.stringify(sample)}});
 }
 function assessCases(rows){
  const factors=[1,1],n=rows.length;
@@ -44,17 +44,24 @@ async function recentReview(bucket,stage){
  return assessCases(prior.length===10?[...prior,...test]:cases.slice(-15));
 }
 async function finishRecord(bucket,record,m,events=[]){
- if(m.stage!=='Finished'||m.status!=='finished'||m.hg==null||m.ag==null||m.hg<record.startScore[0]||m.ag<record.startScore[1])return;
+ if(m.stage!=='Finished'||m.status!=='finished'||![m.hg,m.ag].every(v=>Number.isInteger(v)&&v>=0)||m.hg<record.startScore[0]||m.ag<record.startScore[1])return;
  const final=[m.hg,m.ag];
- const example={vector:record.vector,final,startScore:record.startScore,baseLeft:record.baseLeft};
- const done={...record,settledAt:Date.now(),final,breakScore:[m.breakHome,m.breakAway]};
- // The conditional write makes concurrent settlement first-writer-wins. Only
- // that writer may add learning samples or emit a settlement event.
+ const settledAt=Date.now();
+ const done={...record,settledAt,final,breakScore:[m.breakHome,m.breakAway],
+  outcome:{matchStart:m.start,league:m.league,home:m.home,away:m.away}};
+ // The final is first-writer-wins. Retry derived writes from the persisted final
+ // so an interrupted settlement remains recoverable without changing the grade.
  const inserted=await bucket.put('done/'+m.id,JSON.stringify(done),{onlyIf:{etagDoesNotMatch:'*'}});
  const settled=inserted?done:await readObject(bucket,'done/'+m.id);
+ if(!settled)return;
+ const matchStart=settled.outcome?.matchStart??settled.fixture?.start??m.start;
+ if(Number.isFinite(matchStart)&&Number.isFinite(settled.settledAt)){
+  const example={vector:settled.vector,final:settled.final,startScore:settled.startScore,baseLeft:settled.baseLeft,
+   forecastAt:settled.at,settledAt:settled.settledAt,matchStart,stage:settled.stage,league:settled.fixture?.league??settled.outcome?.league??m.league};
+  await bucket.put('samples/'+String(9999999999-matchStart).padStart(10,'0')+'/'+m.id,'',{onlyIf:{etagDoesNotMatch:'*'},customMetadata:{example:JSON.stringify(example)}});
+  await addReviewCase(bucket,settled,matchStart);
+ }
  if(inserted){
-  await bucket.put('samples/'+String(9999999999-m.start).padStart(10,'0')+'/'+m.id,'',{customMetadata:{example:JSON.stringify(example)}});
-  await addReviewCase(bucket,done,m.start);
   events.push({name:'Settle archived forecast',input:{fixture:m.id,forecastAt:record.at,prediction:record.prediction},output:forecastResultComparison(done)});
  }
  await bucket.delete('open/'+m.id);
@@ -122,17 +129,23 @@ async function audit(bucket,id,env,events=[]){
  }
  if(!m||!['Scheduled','First half','Half-time','Second half'].includes(m.stage)||(m.status==='upcoming'&&m.start*1000<=feed.at))return Response.json(null,{headers:auditHeaders});
  const pre=m.status==='upcoming',second=m.stage==='Second half';
+ const skip=(reason)=>Response.json(record?{...record,collectionSkip:reason}:{collectionSkip:reason},{headers:auditHeaders});
+ if(!Number.isFinite(m.start)||m.start<=0)return skip('fixture kickoff unavailable');
  const n=pre?0:m.stage==='Half-time'?45:Math.max(second?45:0,Math.min(second?90:45,Math.floor((feed.at/1000-m.start)/60)-(second?15:0)));
  const h=pre?0:m.hg,a=pre?0:m.ag;
- if(h==null||a==null||n>=90)return Response.json(record,{headers:auditHeaders});
+ if(h==null||a==null)return skip('live score unavailable');
+ // Without a provider clock, elapsed wall time cannot establish a late checkpoint.
+ if(n>=90)return skip('live clock beyond estimated regulation');
  const key='checks/'+id+'/'+m.stage+'-'+Math.floor(n/5);
  if(record){const prior=await readObject(bucket,key);if(prior)return Response.json({...record,currentReview:prior.review,currentInputs:prior},{headers:auditHeaders})}
  const history=await readFeed('df_hh_1_'+id,1800000,previous,env);
- const rates=matchRates(m,await archivedForm(bucket,m,history.data));if(!rates)return Response.json(record,{headers:auditHeaders});
+ const rates=matchRates(m,await archivedForm(bucket,m,history.data));if(!rates)return skip('forecast inputs unavailable');
  const league=await leagueBaseline(m);
  const blended=blendLeague(rates,league);
  const vector=featureVector(blended,n,h,a);
- const examples=await learningExamples(bucket,vector);
+ // A historical outcome is eligible only when it was already settled at this
+ // forecast timestamp. This prevents future results from leaking into rates.
+ const examples=await learningExamples(bucket,vector,feed.at);
  const learned=learnedAdjustment(vector,examples);
  const share=halfShare(feed.data,m).share,left=splitForecast({...m,hg:h,ag:a},n,...rates,share).left;
  let stats=null;
@@ -147,6 +160,7 @@ async function audit(bucket,id,env,events=[]){
  const split=splitForecast({...m,hg:h,ag:a},n,...adjusted,share);
  const periods=scoreScenario(split,best);
  const check={review,league,factors:learned.factors,minute:n,stage:m.stage,startScore:[h,a],periods,remaining:best.home+best.away-h-a,at:feed.at,prediction:[best.home,best.away],exactScoreProbability:best.probability};
+ if(pre&&Date.now()>=m.start*1000)return Response.json(record,{headers:auditHeaders});
  const savedCheck=await bucket.put(key,JSON.stringify(check),{onlyIf:{etagDoesNotMatch:'*'},customMetadata:{check:JSON.stringify(check)}});
  if(savedCheck){
   const input={fixture:id,stage:m.stage,minute:n,currentScore:[h,a],forecastAt:feed.at};
@@ -157,9 +171,12 @@ async function audit(bucket,id,env,events=[]){
   events.push({name:'Forecast probability validity',kind:'guardrail',passed:evaluations.probabilityValidity,input:{fixture:id,probability:best.probability},output:{passed:evaluations.probabilityValidity}});
  }
  if(record)return Response.json({...record,currentReview:review,currentInputs:check},{headers:auditHeaders});
- record={id,review,referenceLeft:live.rates.map(v=>v*left),...(pre?{lowScoreV1:lowScorePick(...adjusted),comparableV1:comparableScore(...adjusted,examples,[best.home,best.away])}:{}),liveUsed:live.used,stats,at:feed.at,minute:n,stage:m.stage,startScore:[h,a],prediction:[best.home,best.away],exactScoreProbability:best.probability,vector,league,baseLeft:blended.map(v=>v*left),...learned};
+ record={id,review,referenceLeft:live.rates.map(v=>v*left),...(pre?{lowScoreV1:lowScorePick(...adjusted),comparableV1:comparableScore(...adjusted,examples,[best.home,best.away])}:{}),liveUsed:live.used,stats,at:feed.at,minute:n,stage:m.stage,startScore:[h,a],prediction:[best.home,best.away],exactScoreProbability:best.probability,vector,league,baseLeft:blended.map(v=>v*left),...learned,
+  fixture:{home:m.home,away:m.away,homeId:m.homeId,awayId:m.awayId,league:m.league,start:m.start},
+  model:{name:'GoalPulse Poisson form/opponent model',version:'2',parameters:{formWeight:.65,opponentWeight:.35,leagueWeight:league ? .1 : 0,nearestDistance:2,nearestLimit:30,learningFactorMin:.8,learningFactorMax:1.2}}};
+ if(pre&&Date.now()>=m.start*1000)return Response.json(await readObject(bucket,'open/'+id),{headers:auditHeaders});
  const inserted=await bucket.put('open/'+id,JSON.stringify(record),{onlyIf:{etagDoesNotMatch:'*'}});
- if(inserted)events.push({name:'Lock original forecast',input:{fixture:id,stage:m.stage,minute:n,currentScore:[h,a],forecastAt:feed.at},output:{prediction:record.prediction,exactScoreProbability:best.probability}});
+ if(inserted)events.push({name:pre?'Lock original forecast':'Save initial live forecast',input:{fixture:id,stage:m.stage,minute:n,currentScore:[h,a],forecastAt:feed.at},output:{prediction:record.prediction,exactScoreProbability:best.probability}});
  else record=await readObject(bucket,'done/'+id)||await readObject(bucket,'open/'+id);
  return Response.json(record,{headers:auditHeaders});
 }
@@ -193,13 +210,14 @@ async function leagueBaseline(m){
 }
 
 // Paginate all saved outcomes, retaining only the closest candidates in memory.
-async function learningExamples(bucket,vector){
+async function learningExamples(bucket,vector,forecastAt){
  let cursor,closest=[];
  do{
   const page=await bucket.list({prefix:'samples/',cursor,limit:500,include:['customMetadata']});
   for(const item of page.objects){
    try{
     const example=JSON.parse(item.customMetadata.example);
+    if(!Number.isFinite(example.settledAt)||example.settledAt>=forecastAt)continue;
     const distance=example.vector.reduce((v,x,i)=>v+(x-vector[i])**2,0);
     if(Number.isFinite(distance)&&distance<=2)closest.push({example,distance});
    }catch{}
@@ -249,7 +267,7 @@ function forecastResultComparison(record) {
 async function sweep(bucket,after,env,events=[]){
  if(!bucket)throw Error('Storage unavailable');
  const feed=await readFeed('f_1_0_0_en_1',2000,fixtures,env);
- const rows=feed.data.filter(m=>m.id>after).sort((a,b)=>a.id.localeCompare(b.id,'en',{sensitivity:'variant'}));
+ const rows=[...new Map(feed.data.map(m=>[m.id,m])).values()].filter(m=>m.id>after);
  // Use the same ordinal order for selection and continuation.
  rows.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
  const batch=rows.slice(0,6);
@@ -261,7 +279,7 @@ async function sweep(bucket,after,env,events=[]){
     const record=await readObject(bucket,'open/'+m.id);
     const settled=record ? await finishRecord(bucket,record,m,events) : await readObject(bucket,'done/'+m.id);
     const comparison=forecastResultComparison(settled);
-    return {id:m.id,status:comparison?'graded':record?'awaiting regulation result':'result archived',
+    return {id:m.id,status:comparison?'graded':settled?'result archived without eligible forecast':record?'awaiting regulation result':'result archived',
       ...(comparison?{comparison}:{})};
    }
    const fixtureEvents=[];
@@ -269,10 +287,11 @@ async function sweep(bucket,after,env,events=[]){
    events.push(...fixtureEvents);
    const locked=fixtureEvents.some(e=>e.name==='Lock original forecast');
    const checkpoint=fixtureEvents.some(e=>e.name==='Save forecast checkpoint');
-   return {id:m.id,status:locked?'forecast saved':checkpoint?'checkpoint saved':record?.prediction?'forecast already archived':'insufficient data or unsupported stage'};
+   return {id:m.id,status:locked?'forecast saved':checkpoint?'checkpoint saved':record?.collectionSkip?'forecast unavailable':record?.prediction?'forecast already archived':'insufficient data or unsupported stage',
+    ...(record?.collectionSkip?{reason:record.collectionSkip}:{})};
   }catch{return {id:m.id,status:'retry next run'}}
  }));
- const result={at:Date.now(),total:feed.data.length,results,next:rows.length>batch.length?batch.at(-1).id:null};
+ const result={at:Date.now(),total:new Set(feed.data.map(m=>m.id)).size,results,next:rows.length>batch.length?batch.at(-1).id:null};
  await bucket.put('system/last-sweep',JSON.stringify(result));
  return result;
 }
