@@ -22,6 +22,14 @@ AUTH = {"OAI-Sites-Authorization": "Bearer " + SITE["siwc_bypass_bearer_token"]}
 IST = ZoneInfo("Asia/Kolkata")
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+client = urllib.request.build_opener(NoRedirect())
+
+
 def request_json(path: str, *, method: str = "GET"):
     request = urllib.request.Request(
         ORIGIN + path,
@@ -31,7 +39,7 @@ def request_json(path: str, *, method: str = "GET"):
     )
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
+            with client.open(request, timeout=60) as response:
                 return json.load(response)
         except (urllib.error.URLError, TimeoutError):
             if attempt == 2:
@@ -41,7 +49,8 @@ def request_json(path: str, *, method: str = "GET"):
 
 feed = request_json("/api/fixtures")
 fixtures = feed.get("data", feed.get("fixtures", []))
-finished = list({m["id"]: m for m in fixtures if m.get("status") == "finished"}.values())
+finished = list({m["id"]: m for m in fixtures
+                 if m.get("status") == "finished" and m.get("stage") == "Finished"}.values())
 
 
 def audit(match):
@@ -55,7 +64,7 @@ def audit(match):
 with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
     rows = list(pool.map(audit, finished))
 
-now = dt.datetime.now(IST)
+now = dt.datetime.fromtimestamp(feed["at"] / 1000, IST)
 day = now.date() - dt.timedelta(days=1)
 day_start = dt.datetime.combine(day, dt.time.min, IST).timestamp()
 day_end = day_start + 86400
@@ -84,7 +93,11 @@ def add(out, hit):
 
 score = metric()
 periods = {"first_half": metric(), "second_half": metric(), "total_goals": metric()}
-checkpoints = defaultdict(metric)
+# One observation per fixture and bucket. Separate stoppage time and the break.
+checkpoints = {(m, "First half" if m < 45 else "Second half"): metric()
+               for m in range(0, 90, 5)}
+checkpoints[45, "Half-time"] = metric()
+checkpoints[45, "First half"] = metric()
 leagues = defaultdict(lambda: {"score": metric(), "home_residual": [], "away_residual": [], "total_residual": []})
 prediction_modes = Counter()
 evidence_coverage = Counter()
@@ -109,12 +122,38 @@ for match, record, error in rows:
     if not record or not score_pair(record.get("prediction")):
         missing["missing_locked_forecast"] += 1
         continue
-    if record.get("stage") != "Scheduled" or not isinstance(record.get("at"), (int, float)) or record["at"] >= start * 1000:
-        missing["unverified_pre_kickoff_lock"] += 1
-        continue
     final = record.get("final")
-    if match.get("stage") != "Finished" or not score_pair(final) or final != [match.get("hg"), match.get("ag")]:
-        missing["incomplete_outcome"] += 1
+    if record.get("id") != match["id"] or not score_pair(final) or final != [match.get("hg"), match.get("ag")]:
+        missing["incomplete_or_conflicting_outcome"] += 1
+        continue
+    # A live-only forecast can still have independently gradable checkpoints.
+    seen = set()
+    half = []
+    settled = record.get("settledAt") or 0
+    for c in sorted(record.get("checks", []), key=lambda c: c.get("at") or 0):
+        stage, minute = c.get("stage"), c.get("minute")
+        if stage == "Scheduled":
+            continue
+        at = c.get("at")
+        slot = (5 * (minute // 5), stage) if type(minute) is int else None
+        if (slot not in checkpoints or (stage in ("First half", "Half-time") and minute > 45)
+                or (stage == "Half-time" and minute != 45)
+                or not isinstance(at, (int, float)) or not start*1000 <= at < settled
+                or not score_pair(c.get("startScore")) or not score_pair(c.get("prediction"))):
+            missing["incomplete_checkpoint"] += 1
+            continue
+        if stage == "Half-time":
+            half.append(c["startScore"])
+        if slot not in seen:
+            add(checkpoints[slot], exact(c["prediction"], final))
+            seen.add(slot)
+
+    at = record.get("at")
+    lock = record.get("lockedAt", at)
+    if (record.get("stage") != "Scheduled" or not isinstance(at, (int, float))
+            or not isinstance(lock, (int, float)) or not 0 < at <= lock < start*1000
+            or lock >= (record.get("fixture", {}).get("start") or start)*1000):
+        missing["unverified_pre_kickoff_lock"] += 1
         continue
     add(score, exact(record.get("prediction"), final))
     graded.append({"match": match, "record": record})
@@ -137,7 +176,8 @@ for match, record, error in rows:
         add(shadows["comparableV1"]["baseline"], exact(record.get("prediction"), final))
         add(shadows["comparableV1"]["candidate"], exact(comparable, final))
 
-    break_score = record.get("breakScore")
+    # Legacy breakScore can contain second-half goals. Only use observed scores.
+    break_score = half[0] if len(half) == 1 else None
     if score_pair(break_score) and all(b <= f for b, f in zip(break_score, final)):
         actual_first = sum(break_score)
         actual_second = sum(final) - actual_first
@@ -147,29 +187,17 @@ for match, record, error in rows:
     scheduled = next((c for c in record.get("checks", []) if c.get("stage") == "Scheduled" and c.get("at") == record["at"] and c.get("prediction") == record["prediction"]), None)
     if scheduled and isinstance(scheduled.get("periods"), list) and len(scheduled["periods"]) == 3:
         predicted_first, predicted_second, predicted_total = scheduled["periods"]
-        if actual_first is not None:
+        if actual_first is not None and all(type(v) is int and v >= 0 for v in (predicted_first, predicted_second)):
             add(periods["first_half"], goal_hit(predicted_first, actual_first))
             add(periods["second_half"], goal_hit(predicted_second, actual_second))
         else:
-            missing["missing_half_time_outcome"] += 1
-        add(periods["total_goals"], goal_hit(predicted_total, sum(final)))
+            missing["unverified_half_time_or_missing_period_prediction"] += 1
+        if type(predicted_total) is int and predicted_total >= 0:
+            add(periods["total_goals"], goal_hit(predicted_total, sum(final)))
+        else:
+            missing["missing_total_prediction"] += 1
     else:
         missing["missing_prematch_period_forecast"] += 1
-
-    seen_checkpoints = set()
-    for check in sorted(record.get("checks", []), key=lambda c: c.get("at") or 0):
-        if check.get("stage") == "Scheduled":
-            continue
-        minute = check.get("minute")
-        start_score = check.get("startScore")
-        prediction = check.get("prediction")
-        if type(minute) is not int or not 0 <= minute < 90 or not score_pair(start_score) or not score_pair(prediction):
-            missing["incomplete_checkpoint"] += 1
-            continue
-        bucket = (5 * (minute // 5), check.get("stage") or "Unknown")
-        if bucket not in seen_checkpoints:
-            add(checkpoints[bucket], exact(prediction, final))
-            seen_checkpoints.add(bucket)
 
 
 def finish(out):
@@ -221,6 +249,7 @@ residuals = {
 print(json.dumps({
     "site_version": SITE.get("latest_version_number"),
     "feed_at": feed.get("at"),
+    "stale": bool(feed.get("stale")),
     "report_day_ist": str(day),
     "finished_fixture_count_kickoff_proxy": day_fixtures,
     "exact_score": {**score, "gap_to_80_percentage_points": None if score["accuracy"] is None else round(80 - score["accuracy"], 2)},

@@ -10,6 +10,17 @@ export function records(text) {
 }
 const stages = {1:'Scheduled',2:'Live',3:'Finished',4:'Postponed',5:'Cancelled',6:'Extra time',7:'Penalties',8:'Finished',9:'Walkover',10:'After extra time',11:'After penalties',36:'Interrupted',37:'Abandoned',54:'Awarded',12:'First half',13:'Second half',38:'Half-time',42:'Awaiting updates',43:'Delayed'};
 function goals(value) { return /^\d+$/.test(value || '') ? Number(value) : null; }
+// BC and BD count goals in the second period. Never use them directly as
+// the break score. Preserve those inputs separately from the derived split.
+function periodEvidence(row,stage,hg,ag) {
+  const second=[goals(row.BC),goals(row.BD)];
+  const missing={breakHome:null,breakAway:null,breakSource:null,second};
+  if(hg==null||ag==null)return missing;
+  if(stage==='Half-time')return {...missing,breakHome:hg,breakAway:ag,breakSource:'observed'};
+  if(!['Second half','Finished'].includes(stage)||second.some(v=>v==null)||
+     second[0]>hg||second[1]>ag)return missing;
+  return {breakHome:hg-second[0],breakAway:ag-second[1],breakSource:'score-minus-second',second};
+}
 export function fixtures(text) {
   let league='', seen=false;
   const matches=[];
@@ -19,7 +30,9 @@ export function fixtures(text) {
     seen=true;
     if(!r.AE||!r.AF) continue;
     const status=['4','5','9','36','37','42','43','54'].includes(r.AC)?'other':({'1':'upcoming','2':'live','3':'finished'}[r.AB]||'other');
-    matches.push({id:r.AA,home:r.AE,away:r.AF,breakHome:goals(r.BC),breakAway:goals(r.BD),homeId:r.PX,awayId:r.PY,hg:goals(r.AG),ag:goals(r.AH),start:Number(r.AD),league,status,stage:stages[r.AC]||status});
+    const stage=stages[r.AC]||status,hg=goals(r.AG),ag=goals(r.AH);
+    matches.push({id:r.AA,home:r.AE,away:r.AF,homeId:r.PX,awayId:r.PY,
+      hg,ag,start:Number(r.AD),league,status,stage,...periodEvidence(r,stage,hg,ag)});
   }
   if(!seen) throw Error('Unrecognized fixture list');
   return matches;

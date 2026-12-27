@@ -69,7 +69,7 @@ async function modelDiagnostics(bucket){
   training:training.length,validation:comparableValidation.length,baseline,candidate:{...tested,factors:candidate.factors},
   percentagePointChange:100*(tested.accuracy-baseline.accuracy),promote:tested.hits>baseline.hits&&tested.meanAbsoluteGoalError<=baseline.meanAbsoluteGoalError}};
 }
-async function qaStatus(env){
+async function qaStatus(env,receiptsOnly=false){
  const configuration={collectorEndpoint:!!env?.NEATLOGS_ENDPOINT,collectorCredential:!!env?.NEATLOGS_API_KEY,feedCredential:!!env?.FLASHSCORE_FSIGN,storage:!!env?.BUCKET};
  let records=[],historyError=null;
  if(env?.BUCKET)try{
@@ -84,6 +84,7 @@ async function qaStatus(env){
   const queue=await env.BUCKET.list({prefix:TRACE_PENDING,limit:100});
   pending={count:queue.objects.filter(x=>x.key.startsWith(TRACE_PENDING)).length,truncated:!!queue.truncated};
  }catch{backgroundError='Background delivery history could not be read.'}
+ if(receiptsOnly)return Response.json({background,pending,backgroundError,detectorsVerified:false},{headers:{'Cache-Control':'no-store'}});
  let diagnostics;
  try{diagnostics=await modelDiagnostics(env?.BUCKET)}catch{diagnostics={available:false,reason:'Forecast diagnostics could not be read.'}}
  return Response.json({background,pending,backgroundError,sourceCommit:typeof SOURCE_COMMIT==='undefined'?'development':SOURCE_COMMIT,configuration,records,historyError,historyLimit:30,diagnostics,detectorsVerified:false,evalsVerified:false,algorithm:'Statistical Poisson forecast; LLM tokens and inference costs are not applicable.'},{headers:{'Cache-Control':'no-store'}});

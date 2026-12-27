@@ -43,17 +43,48 @@ async function recentReview(bucket,stage){
  const prior=cases.slice(0,-5).filter(x=>x.settled&&x.settled<before).slice(-10);
  return assessCases(prior.length===10?[...prior,...test]:cases.slice(-15));
 }
-async function finishRecord(bucket,record,m,events=[]){
- if(m.stage!=='Finished'||m.status!=='finished'||![m.hg,m.ag].every(v=>Number.isInteger(v)&&v>=0)||m.hg<record.startScore[0]||m.ag<record.startScore[1])return;
+function sameFixture(record,m){
+ if(record.id!==m.id)return false;
+ const f=record.fixture;
+ return !f||['homeId','awayId'].every(k=>!f[k]||f[k]===m[k]);
+}
+function isRegulation(m){
+ return m.stage==='Finished'&&m.status==='finished'&&Number.isSafeInteger(m.start)&&m.start>0&&
+  [m.hg,m.ag].every(v=>Number.isSafeInteger(v)&&v>=0);
+}
+function observedBreak(checks,final,settledAt){
+ const half=checks.filter(c=>c.stage==='Half-time'&&c.minute===45&&Number.isFinite(c.at)&&c.at<settledAt);
+ if(half.length!==1)return null;
+ const score=half[0].startScore;
+ return Array.isArray(score)&&score.length===2&&score.every((v,i)=>Number.isInteger(v)&&v>=0&&v<=final[i])?score:null;
+}
+async function persistResult(bucket,m){
+ // A previously incomplete raw row can be supplemented without replacing it.
+ let key='results/'+m.id;
+ const save=()=>bucket.put(key,JSON.stringify(m),{onlyIf:{etagDoesNotMatch:'*'}});
+ if(await save())return true;
+ let prior=await readObject(bucket,key);
+ if(!prior||['homeId','awayId','start'].some(k=>prior[k]!=null&&prior[k]!==m[k]))return false;
+ if(!isRegulation(prior)){
+  key='regulation-v1/'+m.id;
+  if(await save())return true;
+  prior=await readObject(bucket,key);
+ }
+ return !!prior&&['homeId','awayId','start','hg','ag'].every(k=>prior[k]===m[k]);
+}
+async function finishRecord(bucket,record,m,events=[],resultSaved=false){
+ if(!isRegulation(m)||!sameFixture(record,m)||m.hg<record.startScore[0]||m.ag<record.startScore[1])return;
+ if(!resultSaved&&!await persistResult(bucket,m))return;
  const final=[m.hg,m.ag];
  const settledAt=Date.now();
  const done={...record,settledAt,final,breakScore:[m.breakHome,m.breakAway],
+  breakSource:m.breakSource??null,second:m.second??null,
   outcome:{matchStart:m.start,league:m.league,home:m.home,away:m.away}};
  // The final is first-writer-wins. Retry derived writes from the persisted final
  // so an interrupted settlement remains recoverable without changing the grade.
  const inserted=await bucket.put('done/'+m.id,JSON.stringify(done),{onlyIf:{etagDoesNotMatch:'*'}});
  const settled=inserted?done:await readObject(bucket,'done/'+m.id);
- if(!settled)return;
+ if(!settled||!sameFixture(settled,m)||settled.final?.[0]!==m.hg||settled.final?.[1]!==m.ag)return;
  const matchStart=settled.outcome?.matchStart??settled.fixture?.start??m.start;
  if(Number.isFinite(matchStart)&&Number.isFinite(settled.settledAt)){
   const example={vector:settled.vector,final:settled.final,startScore:settled.startScore,baseLeft:settled.baseLeft,
@@ -68,7 +99,7 @@ async function finishRecord(bucket,record,m,events=[]){
  return settled;
 }
 async function reconcile(bucket,rows,events=[]){
- const matches=new Map(rows.filter(m=>m.status==='finished'&&m.stage==='Finished').map(m=>[m.id,m]));
+ const matches=new Map(uniqueFixtures(rows).filter(m=>validFixtureId(m.id)&&!m.conflict&&isRegulation(m)).map(m=>[m.id,m]));
  let cursor;
  do{
   const page=await bucket.list({prefix:'open/',cursor,limit:500});
@@ -122,24 +153,43 @@ async function audit(bucket,id,env,events=[]){
  if(done)return auditedResponse(bucket,done);
  let record=await readObject(bucket,'open/'+id);
  const feed=await readFeed('f_1_0_0_en_1',2000,fixtures,env);
- const m=feed.data.find(g=>g.id===id);
+ const m=uniqueFixtures(feed.data).find(g=>g.id===id);
+ if(m?.conflict||(record&&m&&!sameFixture(record,m)))return Response.json({collectionSkip:'fixture identity conflict'},{headers:auditHeaders});
+ // Complete only the exact snapshot stored with a successful lock. Never
+ // create a historical checkpoint by recalculating from a newer feed.
+ if(record?.initialCheck)await ensureInitialCheck(bucket,record);
+ if(m?.stage==='Scheduled'&&m.start*1000<=feed.at)
+  return Response.json({...record,collectionSkip:'kickoff passed without live update'},{headers:auditHeaders});
  if(record&&(!m||!['First half','Half-time','Second half'].includes(m.stage))){
   if(m)record=await finishRecord(bucket,record,m,events)||record;
   return auditedResponse(bucket,record);
  }
- if(!m||!['Scheduled','First half','Half-time','Second half'].includes(m.stage)||(m.status==='upcoming'&&m.start*1000<=feed.at))return Response.json(null,{headers:auditHeaders});
- const pre=m.status==='upcoming',second=m.stage==='Second half';
+ if(!m||!['Scheduled','First half','Half-time','Second half'].includes(m.stage))return Response.json(null,{headers:auditHeaders});
+ const pre=m.stage==='Scheduled',second=m.stage==='Second half';
  const skip=(reason)=>Response.json(record?{...record,collectionSkip:reason}:{collectionSkip:reason},{headers:auditHeaders});
- if(!Number.isFinite(m.start)||m.start<=0)return skip('fixture kickoff unavailable');
+ if(!Number.isSafeInteger(m.start)||m.start<=0)return skip('fixture kickoff unavailable');
+ if(!record&&pre&&await readObject(bucket,'checks/'+id+'/Scheduled-0'))
+  return skip('unpaired pre-match checkpoint');
+ if(!m.homeId||!m.awayId||m.homeId===m.awayId)return skip('team identity unavailable');
+ if(pre?m.status!=='upcoming'||feed.at>=m.start*1000:m.status!=='live'||feed.at<m.start*1000)return skip('stage and kickoff disagree');
  const n=pre?0:m.stage==='Half-time'?45:Math.max(second?45:0,Math.min(second?90:45,Math.floor((feed.at/1000-m.start)/60)-(second?15:0)));
  const h=pre?0:m.hg,a=pre?0:m.ag;
  if(h==null||a==null)return skip('live score unavailable');
  // Without a provider clock, elapsed wall time cannot establish a late checkpoint.
  if(n>=90)return skip('live clock beyond estimated regulation');
- const key='checks/'+id+'/'+m.stage+'-'+Math.floor(n/5);
+ // Store the estimated minute and its fixed five-minute bucket. Half-time
+ // is a distinct observation, never a substitute for a second-half forecast.
+ const slot=5*Math.floor(n/5);
+ const key='checks/'+id+'/'+m.stage+'-'+(slot/5);
  if(record){const prior=await readObject(bucket,key);if(prior)return Response.json({...record,currentReview:prior.review,currentInputs:prior},{headers:auditHeaders})}
  const history=await readFeed('df_hh_1_'+id,1800000,previous,env);
- const rates=matchRates(m,await archivedForm(bucket,m,history.data));if(!rates)return skip('forecast inputs unavailable');
+ const games=await archivedForm(bucket,m,history.data);
+ const prior=games.filter(g=>g.id!==id&&g.start+10800<m.start);
+ const historyCounts=[m.homeId,m.awayId].map(team=>prior.filter(g=>g.home===team||g.away===team).length);
+ if(historyCounts.includes(0))return skip(historyCounts.every(v=>v===0)?'both teams lack history':historyCounts[0]?'away history unavailable':'home history unavailable');
+ const analysis=rateAnalysis(m,games);
+ if(!analysis)return skip('forecast inputs unavailable');
+ const rates=analysis.rates;
  const league=await leagueBaseline(m);
  const blended=blendLeague(rates,league);
  const vector=featureVector(blended,n,h,a);
@@ -159,9 +209,27 @@ async function audit(bucket,id,env,events=[]){
  const best=scoreForecast(h,a,...adjusted,90*(1-left)).scores[0];
  const split=splitForecast({...m,hg:h,ag:a},n,...adjusted,share);
  const periods=scoreScenario(split,best);
- const check={review,league,factors:learned.factors,minute:n,stage:m.stage,startScore:[h,a],periods,remaining:best.home+best.away-h-a,at:feed.at,prediction:[best.home,best.away],exactScoreProbability:best.probability};
- if(pre&&Date.now()>=m.start*1000)return Response.json(record,{headers:auditHeaders});
- const savedCheck=await bucket.put(key,JSON.stringify(check),{onlyIf:{etagDoesNotMatch:'*'},customMetadata:{check:JSON.stringify(check)}});
+ const check={review,league,factors:learned.factors,minute:n,slot,stage:m.stage,startScore:[h,a],periods,remaining:best.home+best.away-h-a,at:feed.at,prediction:[best.home,best.away],exactScoreProbability:best.probability};
+ if(!record){
+   const candidate={id,initialCheck:check,inputs:{historyCounts,form:analysis.form,opponent:analysis.opponent,share,historyAt:history.at},review,referenceLeft:live.rates.map(v=>v*left),...(pre?{lowScoreV1:lowScorePick(...adjusted),comparableV1:comparableScore(...adjusted,examples,[best.home,best.away])}:{}),liveUsed:live.used,stats,at:feed.at,minute:n,stage:m.stage,startScore:[h,a],prediction:[best.home,best.away],exactScoreProbability:best.probability,vector,league,baseLeft:blended.map(v=>v*left),...learned,
+    fixture:{home:m.home,away:m.away,homeId:m.homeId,awayId:m.awayId,league:m.league,start:m.start},
+    model:{name:'GoalPulse Poisson form/opponent model',version:'2',parameters:{formWeight:.65,opponentWeight:.35,leagueWeight:league ? .1 : 0,nearestDistance:2,nearestLimit:30,learningFactorMin:.8,learningFactorMax:1.2}}};
+   // One conditional write owns both the original and its period forecast.
+   // The secondary checkpoint index can fail or race without changing either.
+   const lockedAt=Date.now();
+   if(pre&&lockedAt>=m.start*1000)return Response.json(null,{headers:auditHeaders});
+   candidate.lockedAt=lockedAt;
+   const inserted=await bucket.put('open/'+id,JSON.stringify(candidate),{onlyIf:{etagDoesNotMatch:'*'}});
+   if(!inserted){
+    const winner=await readObject(bucket,'done/'+id)||await readObject(bucket,'open/'+id);
+    if(!winner)throw Error('Lock winner missing');
+    if(winner.initialCheck&&!winner.final)await ensureInitialCheck(bucket,winner);
+    return Response.json(winner,{headers:auditHeaders});
+   }
+   record=candidate;
+   events.push({name:pre?'Lock original forecast':'Save initial live forecast',input:{fixture:id,stage:m.stage,minute:n,currentScore:[h,a],forecastAt:feed.at},output:{prediction:record.prediction,exactScoreProbability:best.probability}});
+ }
+ const savedCheck=await storeCheck(bucket,key,check);
  if(savedCheck){
   const input={fixture:id,stage:m.stage,minute:n,currentScore:[h,a],forecastAt:feed.at};
   const output={home:best.home,away:best.away,exactScoreProbability:best.probability,periods};
@@ -170,22 +238,28 @@ async function audit(bucket,id,env,events=[]){
   events.push({name:'Forecast score consistency',kind:'guardrail',passed:evaluations.scoreConsistency,input,output:{passed:evaluations.scoreConsistency,predictedScore:[best.home,best.away]}});
   events.push({name:'Forecast probability validity',kind:'guardrail',passed:evaluations.probabilityValidity,input:{fixture:id,probability:best.probability},output:{passed:evaluations.probabilityValidity}});
  }
- if(record)return Response.json({...record,currentReview:review,currentInputs:check},{headers:auditHeaders});
- record={id,review,referenceLeft:live.rates.map(v=>v*left),...(pre?{lowScoreV1:lowScorePick(...adjusted),comparableV1:comparableScore(...adjusted,examples,[best.home,best.away])}:{}),liveUsed:live.used,stats,at:feed.at,minute:n,stage:m.stage,startScore:[h,a],prediction:[best.home,best.away],exactScoreProbability:best.probability,vector,league,baseLeft:blended.map(v=>v*left),...learned,
-  fixture:{home:m.home,away:m.away,homeId:m.homeId,awayId:m.awayId,league:m.league,start:m.start},
-  model:{name:'GoalPulse Poisson form/opponent model',version:'2',parameters:{formWeight:.65,opponentWeight:.35,leagueWeight:league ? .1 : 0,nearestDistance:2,nearestLimit:30,learningFactorMin:.8,learningFactorMax:1.2}}};
- if(pre&&Date.now()>=m.start*1000)return Response.json(await readObject(bucket,'open/'+id),{headers:auditHeaders});
- const inserted=await bucket.put('open/'+id,JSON.stringify(record),{onlyIf:{etagDoesNotMatch:'*'}});
- if(inserted)events.push({name:pre?'Lock original forecast':'Save initial live forecast',input:{fixture:id,stage:m.stage,minute:n,currentScore:[h,a],forecastAt:feed.at},output:{prediction:record.prediction,exactScoreProbability:best.probability}});
- else record=await readObject(bucket,'done/'+id)||await readObject(bucket,'open/'+id);
- return Response.json(record,{headers:auditHeaders});
+ const current=savedCheck?check:await readObject(bucket,key);
+ return Response.json({...record,currentReview:current?.review,currentInputs:current},{headers:auditHeaders});
+}
+async function storeCheck(bucket,key,check){
+ return bucket.put(key,JSON.stringify(check),{onlyIf:{etagDoesNotMatch:'*'},customMetadata:{check:JSON.stringify(check)}});
+}
+async function ensureInitialCheck(bucket,record){
+ const c=record.initialCheck;
+ const key='checks/'+record.id+'/'+c.stage+'-'+Math.floor(c.minute/5);
+ if(!await readObject(bucket,key))await storeCheck(bucket,key,c);
 }
 
 async function auditedResponse(bucket,record){
  if(!record.final)return Response.json(record,{headers:auditHeaders});
  const list=await bucket.list({prefix:'checks/'+record.id+'/',include:['customMetadata']});
- const checks=list.objects.map(item=>JSON.parse(item.customMetadata.check)).sort((a,b)=>a.at-b.at);
- return Response.json({...record,checks},{headers:auditHeaders});
+ const checks=list.objects.map(item=>JSON.parse(item.customMetadata.check));
+ if(record.initialCheck&&!checks.some(c=>c.at===record.at&&c.stage===record.stage))checks.push(record.initialCheck);
+ checks.sort((a,b)=>a.at-b.at);
+ // Older breakScore values may hold second-half goals. Expose observed
+ // half-time evidence separately without overwriting any archived field.
+ const observedHalfTime=observedBreak(checks,record.final,record.settledAt);
+ return Response.json({...record,checks,observedHalfTime},{headers:auditHeaders});
 }
 
 const seasonCache=new Map();
@@ -264,21 +338,43 @@ function forecastResultComparison(record) {
   totalGoalsAbsoluteError: Math.abs(home+away-finalHome-finalAway)
  };
 }
-async function sweep(bucket,after,env,events=[]){
+function validFixtureId(id){
+ return typeof id==='string'&&/^[A-Za-z0-9]{6,12}$/.test(id);
+}
+function uniqueFixtures(matches){
+ const ids=new Map();
+ for(const m of matches){
+  const prior=ids.get(m.id);
+  if(!prior)ids.set(m.id,m);
+  else if(['homeId','awayId','start','stage','status','hg','ag'].some(k=>m[k]!==prior[k]))
+   ids.set(m.id,{...prior,conflict:true});
+ }
+ return [...ids.values()];
+}
+async function sweep(bucket,after,env,events=[],liveOnly=false){
  if(!bucket)throw Error('Storage unavailable');
  const feed=await readFeed('f_1_0_0_en_1',2000,fixtures,env);
- const rows=[...new Map(feed.data.map(m=>[m.id,m])).values()].filter(m=>m.id>after);
+ const unique=uniqueFixtures(feed.data);
+ const fixturesToProcess=unique.filter(m=>validFixtureId(m.id)&&(!liveOnly||m.status==='live'));
+ const rows=fixturesToProcess.filter(m=>m.id>after);
  // Use the same ordinal order for selection and continuation.
  rows.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
  const batch=rows.slice(0,6);
  const results=await Promise.all(batch.map(async m=>{
   try{
+   if(m.conflict)return {id:m.id,status:'fixture identity conflict'};
    if(m.status==='finished'){
-    await bucket.put('results/'+m.id,JSON.stringify(m));
-    await indexResult(bucket,m);
+    if(!isRegulation(m))return {id:m.id,status:'awaiting regulation result'};
     const record=await readObject(bucket,'open/'+m.id);
-    const settled=record ? await finishRecord(bucket,record,m,events) : await readObject(bucket,'done/'+m.id);
-    const comparison=forecastResultComparison(settled);
+    if(record&&!sameFixture(record,m))return {id:m.id,status:'fixture identity conflict'};
+    const done=await readObject(bucket,'done/'+m.id);
+    if(done&&(!sameFixture(done,m)||done.final?.[0]!==m.hg||done.final?.[1]!==m.ag))return {id:m.id,status:'result conflict'};
+    if(!await persistResult(bucket,m))return {id:m.id,status:'result conflict'};
+    await indexResult(bucket,m);
+    const settled=record ? await finishRecord(bucket,record,m,events,true) : done;
+    const locked=settled?.stage==='Scheduled'&&settled.at>0&&settled.at<m.start*1000&&
+      (settled.lockedAt??settled.at)<Math.min(m.start,settled.fixture?.start??m.start)*1000;
+    const comparison=locked?forecastResultComparison(settled):null;
     return {id:m.id,status:comparison?'graded':settled?'result archived without eligible forecast':record?'awaiting regulation result':'result archived',
       ...(comparison?{comparison}:{})};
    }
@@ -291,7 +387,8 @@ async function sweep(bucket,after,env,events=[]){
     ...(record?.collectionSkip?{reason:record.collectionSkip}:{})};
   }catch{return {id:m.id,status:'retry next run'}}
  }));
- const result={at:Date.now(),total:new Set(feed.data.map(m=>m.id)).size,results,next:rows.length>batch.length?batch.at(-1).id:null};
- await bucket.put('system/last-sweep',JSON.stringify(result));
+ const invalidIds=unique.filter(m=>!validFixtureId(m.id)).length;
+ const result={at:Date.now(),total:fixturesToProcess.length,invalidIds,results,next:rows.length>batch.length?batch.at(-1).id:null};
+ await bucket.put(liveOnly?'system/last-live-sweep':'system/last-sweep',JSON.stringify(result));
  return result;
 }
