@@ -5,6 +5,7 @@ in process memory and never written to disk or included in output.
 """
 from __future__ import annotations
 
+import argparse
 import concurrent.futures
 import datetime as dt
 import json
@@ -13,12 +14,16 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 
-SITE = json.loads(sys.stdin.readline())
-ORIGIN = SITE["current_live_url"].rstrip("/")
-AUTH = {"OAI-Sites-Authorization": "Bearer " + SITE["siwc_bypass_bearer_token"]}
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--snapshot", type=Path, help="Credential-free JSON with feed and audit rows")
+options = parser.parse_args()
+SITE = {} if options.snapshot else json.loads(sys.stdin.readline())
+ORIGIN = SITE["current_live_url"].rstrip("/") if SITE else None
+AUTH = {"OAI-Sites-Authorization": "Bearer " + SITE["siwc_bypass_bearer_token"]} if SITE else {}
 IST = ZoneInfo("Asia/Kolkata")
 
 
@@ -47,10 +52,10 @@ def request_json(path: str, *, method: str = "GET"):
             time.sleep(1 << attempt)
 
 
-feed = request_json("/api/fixtures")
+snapshot = json.loads(options.snapshot.read_text(encoding="utf-8")) if options.snapshot else None
+feed = snapshot["feed"] if snapshot is not None else request_json("/api/fixtures")
 fixtures = feed.get("data", feed.get("fixtures", []))
-finished = list({m["id"]: m for m in fixtures
-                 if m.get("status") == "finished" and m.get("stage") == "Finished"}.values())
+finished = list({m["id"]: m for m in fixtures if m.get("status") == "finished"}.values())
 
 
 def audit(match):
@@ -61,8 +66,14 @@ def audit(match):
         return match, None, type(error).__name__
 
 
-with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-    rows = list(pool.map(audit, finished))
+regulation = [m for m in finished if m.get("stage") == "Finished"]
+if snapshot is None:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        audited = {match["id"]: (record, error) for match, record, error in pool.map(audit, regulation)}
+else:
+    audited = {fixture_id: (record, error) for fixture_id, record, error in snapshot["rows"]}
+rows = [(match, *audited.get(match["id"], (None, "Audit unavailable")))
+        for match in finished]
 
 now = dt.datetime.fromtimestamp(feed["at"] / 1000, IST)
 day = now.date() - dt.timedelta(days=1)
@@ -116,6 +127,9 @@ for match, record, error in rows:
     if not in_day:
         continue
     day_fixtures += 1
+    if match.get("stage") != "Finished":
+        missing["finished_without_separate_regulation_score"] += 1
+        continue
     if error:
         missing["audit_request_failed"] += 1
         continue
@@ -263,5 +277,5 @@ print(json.dumps({
     "missing": missing,
     "latest_graded": latest,
     "latest_residuals": residuals,
-    "coverage": {"feed_finished": len(finished), "audits_attempted": len(rows)},
+    "coverage": {"feed_finished": len(finished), "regulation_fixtures": len(regulation), "audits_available": sum(m["id"] in audited for m in regulation)},
 }, indent=2, default=dict))
