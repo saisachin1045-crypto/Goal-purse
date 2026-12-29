@@ -190,15 +190,26 @@ for match, record, error in rows:
         add(shadows["comparableV1"]["baseline"], exact(record.get("prediction"), final))
         add(shadows["comparableV1"]["candidate"], exact(comparable, final))
 
-    # Legacy breakScore can contain second-half goals. Only use observed scores.
-    break_score = half[0] if len(half) == 1 else None
-    if score_pair(break_score) and all(b <= f for b, f in zip(break_score, final)):
-        actual_first = sum(break_score)
-        actual_second = sum(final) - actual_first
-    else:
-        actual_first = actual_second = None
+    # Legacy breakScore can contain second-half goals. Use only explicitly
+    # sourced period data and withhold grades if independent values disagree.
+    break_evidence = list(half)
+    if match.get("breakSource") in ("observed", "score-minus-second"):
+        break_evidence.append([match.get("breakHome"), match.get("breakAway")])
+    if record.get("breakSource") in ("observed", "score-minus-second"):
+        break_evidence.append(record.get("breakScore"))
+    valid_breaks = {tuple(pair) for pair in break_evidence
+                    if score_pair(pair) and all(b <= f for b, f in zip(pair, final))}
+    if len(valid_breaks) > 1:
+        missing["conflicting_half_time_evidence"] += 1
+    actual_first = sum(next(iter(valid_breaks))) if len(valid_breaks) == 1 else None
+    actual_second = sum(final) - actual_first if actual_first is not None else None
 
-    scheduled = next((c for c in record.get("checks", []) if c.get("stage") == "Scheduled" and c.get("at") == record["at"] and c.get("prediction") == record["prediction"]), None)
+    # The lock owns its initial forecast even if the secondary index failed.
+    original = record.get("initialCheck")
+    candidates = ([original] if isinstance(original, dict) else []) + record.get("checks", [])
+    scheduled = next((c for c in candidates if c.get("stage") == "Scheduled"
+                      and c.get("at") == record["at"]
+                      and c.get("prediction") == record["prediction"]), None)
     if scheduled and isinstance(scheduled.get("periods"), list) and len(scheduled["periods"]) == 3:
         predicted_first, predicted_second, predicted_total = scheduled["periods"]
         if actual_first is not None and all(type(v) is int and v >= 0 for v in (predicted_first, predicted_second)):
