@@ -104,3 +104,21 @@ test('Receipt check avoids the full model scan',async()=>{
  const r=await harness().request('/api/qa?receipts=1','GET');
  assert.equal(r.pending.count,0);assert.equal(r.diagnostics,undefined);
 });
+
+test('A corrected half-time score is reported while the original archive and final grade are preserved',async()=>{
+ const h=harness();
+ await h.request();
+ h.set(row(3,3,0,'¬BC÷2¬BD÷0'),110);
+ assert.equal((await h.request()).results[0].status,'graded');
+ const original=await h.request('/api/audit/Match001');
+ h.set(row(3,3,0,'¬BC÷1¬BD÷0'),111);
+ const result=(await h.request()).results[0];
+ assert.equal(result.status,'graded');
+ assert.equal(result.comparison.finalScore,'3-0');
+ assert.deepEqual(result.halfTimeConflict,{archived:[1,0],incoming:[2,0],
+  archivedSource:'score-minus-second',incomingSource:'score-minus-second'});
+ assert.deepEqual(await h.request('/api/audit/Match001'),original);
+ assert.equal(h.read('results/Match001').breakHome,1);
+ h.set(row(3,3,0),112);
+ assert.equal((await h.request()).results[0].halfTimeConflict,undefined);
+});

@@ -325,6 +325,16 @@ async function backfillForm(bucket,after){
  const indexed=await Promise.all(page.objects.map(async item=>indexResult(bucket,await readObject(bucket,item.key))));
  return {processed:indexed.length,indexed:indexed.filter(Boolean).length,next:page.truncated?page.cursor:null};
 }
+function halfTimeResultConflict(record,m){
+ const trustedSources=['observed','score-minus-second'];
+ const archived=record?.breakScore;
+ const incoming=[m.breakHome,m.breakAway];
+ const valid=score=>Array.isArray(score)&&score.length===2&&
+  score.every((value,i)=>Number.isSafeInteger(value)&&value>=0&&value<=record.final[i]);
+ if(!record?.final||!trustedSources.includes(record.breakSource)||!trustedSources.includes(m.breakSource)||
+    !valid(archived)||!valid(incoming)||archived.every((value,i)=>value===incoming[i]))return null;
+ return {archived,incoming,archivedSource:record.breakSource,incomingSource:m.breakSource};
+}
 function forecastResultComparison(record) {
  if (!record?.final || !record.prediction) return null;
  const [home, away] = record.prediction;
@@ -375,8 +385,9 @@ async function sweep(bucket,after,env,events=[],liveOnly=false){
     const locked=settled?.stage==='Scheduled'&&settled.at>0&&settled.at<m.start*1000&&
       (settled.lockedAt??settled.at)<Math.min(m.start,settled.fixture?.start??m.start)*1000;
     const comparison=locked?forecastResultComparison(settled):null;
+    const halfTimeConflict=halfTimeResultConflict(settled,m);
     return {id:m.id,status:comparison?'graded':settled?'result archived without eligible forecast':record?'awaiting regulation result':'result archived',
-      ...(comparison?{comparison}:{})};
+      ...(comparison?{comparison}:{}),...(halfTimeConflict?{halfTimeConflict}:{})};
    }
    const fixtureEvents=[];
    const response=await audit(bucket,m.id,env,fixtureEvents),record=await response.json();
