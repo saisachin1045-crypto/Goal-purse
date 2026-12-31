@@ -98,12 +98,28 @@ async function finishRecord(bucket,record,m,events=[],resultSaved=false){
  await bucket.delete('open/'+m.id);
  return settled;
 }
+async function recoverArchivedSettlement(bucket,record,events){
+ // History rows have scores but no regulation status. Recover only from
+ // a previously persisted regulation result with verified fixture identity.
+ const m=await readObject(bucket,'regulation-v1/'+record.id)??await readObject(bucket,'results/'+record.id);
+ const fixture=record.fixture;
+ if(!m||!fixture?.homeId||!fixture?.awayId||fixture.start!==m.start||
+    !sameFixture(record,m)||!isRegulation(m)||record.at>=m.start*1000)return;
+ return finishRecord(bucket,record,m,events);
+}
 async function reconcile(bucket,rows,events=[]){
- const matches=new Map(uniqueFixtures(rows).filter(m=>validFixtureId(m.id)&&!m.conflict&&isRegulation(m)).map(m=>[m.id,m]));
+ const matches=new Map(uniqueFixtures(rows).filter(m=>validFixtureId(m.id)).map(m=>[m.id,m]));
  let cursor;
  do{
   const page=await bucket.list({prefix:'open/',cursor,limit:500});
-  for(const item of page.objects){const m=matches.get(item.key.slice(5));if(m){const record=await readObject(bucket,item.key);if(record)await finishRecord(bucket,record,m,events)}}
+  for(const item of page.objects){
+   const m=matches.get(item.key.slice(5));
+   if(m&&(m.conflict||!isRegulation(m)))continue;
+   const record=await readObject(bucket,item.key);
+   if(!record)continue;
+   if(m)await finishRecord(bucket,record,m,events);
+   else await recoverArchivedSettlement(bucket,record,events);
+  }
   cursor=page.truncated?page.cursor:undefined;
  }while(cursor)
 }
@@ -161,7 +177,8 @@ async function audit(bucket,id,env,events=[]){
  if(m?.stage==='Scheduled'&&m.start*1000<=feed.at)
   return Response.json({...record,collectionSkip:'kickoff passed without live update'},{headers:auditHeaders});
  if(record&&(!m||!['First half','Half-time','Second half'].includes(m.stage))){
-  if(m)record=await finishRecord(bucket,record,m,events)||record;
+  const settled=m?await finishRecord(bucket,record,m,events):await recoverArchivedSettlement(bucket,record,events);
+  record=settled??record;
   return auditedResponse(bucket,record);
  }
  if(!m||!['Scheduled','First half','Half-time','Second half'].includes(m.stage))return Response.json(null,{headers:auditHeaders});

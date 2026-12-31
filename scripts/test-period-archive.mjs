@@ -122,3 +122,24 @@ test('A corrected half-time score is reported while the original archive and fin
  h.set(row(3,3,0),112);
  assert.equal((await h.request()).results[0].halfTimeConflict,undefined);
 });
+
+test('Archive audit recovers a saved regulation result after the fixture leaves the feed',async()=>{
+ const h=harness(),path='/api/audit/Match001';
+ await h.request();
+ const original=h.read('open/Match001');
+ h.faults.add('done/Match001');
+ h.set(row(3,2,0,'¬BC÷1¬BD÷0'),110);
+ assert.equal((await h.request()).results[0].status,'retry next run');
+ const result=h.read('results/Match001');
+ h.set(row(1,0,0,'','Match002'),120);
+ const stale={...result,start:result.start+3600};
+ h.db.set('results/Match001',{value:JSON.stringify(stale)});
+ assert.equal((await h.request(path)).final,undefined);
+ h.db.set('results/Match001',{value:JSON.stringify(result)});
+ const settled=await h.request(path);
+ assert.deepEqual(settled.final,[2,0]);
+ assert.deepEqual(settled.prediction,original.prediction);
+ assert.deepEqual(h.read('results/Match001'),result);
+ assert.deepEqual(await h.request(path),settled);
+ assert.equal(h.db.has('open/Match001'),false);
+});
