@@ -166,8 +166,14 @@ function comparableScore(home,away,examples,baseline){
 async function audit(bucket,id,env,events=[]){
  if(!bucket)return Response.json({error:'Forecast storage unavailable'},{status:503});
  const done=await readObject(bucket,'done/'+id);
- if(done)return auditedResponse(bucket,done);
  let record=await readObject(bucket,'open/'+id);
+ if(done){
+  // A failure after the final write can leave the learning indexes incomplete.
+  // Resume from the saved result and keep the original outcome and timestamp.
+  if(record&&record.id===done.id&&record.at===done.at&&record.stage===done.stage)
+   await recoverArchivedSettlement(bucket,record,events);
+  return auditedResponse(bucket,done);
+ }
  const feed=await readFeed('f_1_0_0_en_1',2000,fixtures,env);
  const m=uniqueFixtures(feed.data).find(g=>g.id===id);
  if(m?.conflict||(record&&m&&!sameFixture(record,m)))return Response.json({collectionSkip:'fixture identity conflict'},{headers:auditHeaders});

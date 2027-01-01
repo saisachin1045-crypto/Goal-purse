@@ -143,3 +143,23 @@ test('Archive audit recovers a saved regulation result after the fixture leaves 
  assert.deepEqual(await h.request(path),settled);
  assert.equal(h.db.has('open/Match001'),false);
 });
+
+test('An audit completes interrupted learning writes after the final is already saved',async()=>{
+ const h=harness(),path='/api/audit/Match001';
+ await h.request();
+ const sample='samples/'+String(9999999999-kickoff).padStart(10,'0')+'/Match001';
+ h.faults.add(sample);
+ h.set(row(3,2,0,'¬BC÷1¬BD÷0'),110);
+ assert.equal((await h.request()).results[0].status,'retry next run');
+ const final=h.read('done/Match001');
+ assert.ok(h.db.has('open/Match001'));
+ assert.ok(!h.db.has(sample));
+ h.set(row(1,0,0,'','Match002'),120);
+ const result=await h.request(path);
+ assert.deepEqual(result.final,final.final);
+ assert.equal(result.settledAt,final.settledAt);
+ assert.deepEqual(h.read('done/Match001'),final);
+ assert.ok(h.db.has(sample));
+ assert.ok(!h.db.has('open/Match001'));
+ assert.deepEqual(await h.request(path),result);
+});
