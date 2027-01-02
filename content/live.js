@@ -99,11 +99,31 @@ async function refresh(){
   if(!rows.length)el('board').textContent='No verified score available.';
  }finally{busy=false;el('refresh').disabled=false}
 }
+function matchSummary(m){
+ const valid=v=>Number.isInteger(v)&&v>=0;
+ const score=(h,a)=>valid(h)&&valid(a)?h+' – '+a:'Not reported';
+ const before=m.status==='upcoming';
+ const first=m.stage==='First half';
+ const half=m.stage==='Half-time';
+ const h=half?m.hg:m.breakHome,a=half?m.ag:m.breakAway;
+ const second=['Second half','Finished'].includes(m.stage)&&[h,a,m.hg,m.ag].every(valid)&&m.hg>=h&&m.ag>=a;
+ return [
+  ['Half-time',before?'Not started':first?'Not reached yet':score(h,a)],
+  ['Second half',before?'Not started':first||half?'Not started':second?score(m.hg-h,m.ag-a):'Not reported'],
+  [m.status==='finished'?'Final score':'Score',before?'Not started':score(m.hg,m.ag)]
+ ];
+}
 function matchExtras(m){
- const line=(label,value)=>'<div class="statline"><span>'+label+'</span><b>'+value+'</b></div>';
- const score=(h,a)=>h==null||a==null?'—':h+' – '+a;
- const second=['Second half','Finished'].includes(m.stage)&&m.breakHome!=null&&m.breakAway!=null&&m.hg!=null&&m.ag!=null&&m.hg>=m.breakHome&&m.ag>=m.breakAway;
- el('summary').innerHTML=line('Half-time',score(m.breakHome,m.breakAway))+line('Second half',second?score(m.hg-m.breakHome,m.ag-m.breakAway):'—')+line(m.status==='finished'?'Final score':'Score',score(m.hg,m.ag));
+ const summary=el('summary');
+ summary.replaceChildren(...matchSummary(m).map(([label,value])=>{
+  const row=document.createElement('div');row.className='statline';
+  const name=document.createElement('span'),score=document.createElement('b');
+  name.textContent=label;score.textContent=value;row.append(name,score);return row;
+ }));
+ if(m.breakSource==='score-minus-second'){
+  const note=document.createElement('small');note.textContent='Half-time inferred from the score and second-half goals.';summary.append(note);
+ }
+ if(stale){const note=document.createElement('small');note.textContent='Saved snapshot · '+time(feedTime);summary.append(note)}
  const fixtures=rows.filter(x=>x.id!==m.id&&x.league===m.league&&x.status==='upcoming').sort((a,b)=>a.start-b.start).slice(0,3);
  el('related').innerHTML=fixtures.map(x=>'<div class="statline"><a href="#match/'+encodeURIComponent(x.id)+'">'+escapeText(x.home)+' · '+escapeText(x.away)+'<small>'+escapeText(time(x.start*1000))+'</small></a></div>').join('')||'No upcoming fixtures in this feed.';
 }
@@ -128,7 +148,8 @@ async function showAudit(m,version){
   }catch{if(version===generation)panel.textContent='Archive unavailable. Forecasts can still run.';return null}
  }
  if(version!==generation)return record;
- if(!record){
+ if(!record?.prediction){
+  if(record?.collectionSkip){panel.textContent='Forecast unavailable · '+record.collectionSkip;return null}
   if(m.status==='finished'){
    const final=m.hg!=null&&m.ag!=null?escapeText(m.hg)+' – '+escapeText(m.ag):'Unavailable';
    panel.innerHTML='<b>Final result available</b><div class="statline"><span>Original prediction</span><strong>Not recorded</strong></div><div class="statline"><span>Final score</span><strong>'+final+'</strong></div><small>No forecast was saved before this match finished. An original-prediction comparison is unavailable.</small>';
@@ -154,14 +175,16 @@ async function showAudit(m,version){
  }
  if(record.final){
   const total=record.final[0]+record.final[1];
-  const ht=record.breakScore??[m.breakHome,m.breakAway];
+  // Do not grade either period from ambiguous legacy breakScore fields.
+  const ht=record.observedHalfTime??[null,null];
   const valid=ht.every((v,i)=>Number.isInteger(v)&&v>=0&&v<=record.final[i]);
   const first=valid?ht[0]+ht[1]:null;
   const actual=[first,valid?total-first:null,total];
+  if(!valid)panel.insertAdjacentHTML('beforeend','<small>Half-time was not independently observed. Only total goals are graded.</small>');
   const checks=record.checks||[];
   if(!checks.length)panel.insertAdjacentHTML('beforeend','<small>No period or live checkpoints were recorded for this match.</small>');
   for(const c of checks){
-   const rows=c.stage==='Scheduled'?['First half','Second half','Full match'].map((label,i)=>[label,c.periods[i],actual[i]]):[['Goals after checkpoint',c.remaining,total-c.startScore[0]-c.startScore[1]]];
+   const rows=c.stage==='Scheduled'?['First half','Second half','Full match'].map((label,i)=>[label,c.periods?.[i],actual[i]]):[['Goals after checkpoint',c.remaining,total-c.startScore[0]-c.startScore[1]]];
    const lines=rows.map(([label,pred,real])=>'<div class="statline"><span>'+label+'</span><strong>'+(pred??'—')+' / '+(real??'—')+'</strong></div>').join('');
    panel.insertAdjacentHTML('beforeend','<details><summary>'+escapeText(c.stage)+(c.stage==='Scheduled'?' forecast':' · '+c.minute+'′')+'</summary><small>Predicted / actual goals</small>'+lines+'</details>');
   }

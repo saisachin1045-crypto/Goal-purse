@@ -2,6 +2,8 @@ name: GoalPulse telemetry checks
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 jobs:
   verify:
@@ -15,5 +17,7 @@ jobs:
         run: node scripts/test-telemetry.mjs
       - name: Build worker
         run: node scripts/build.mjs
+      - name: Run regression suite
+        run: for t in scripts/test-*.mjs; do node "$t" || exit 1; done
       - name: Validate worker artifact
         run: node scripts/validate-artifact.mjs

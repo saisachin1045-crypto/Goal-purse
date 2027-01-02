@@ -14,7 +14,7 @@ async function readFeed(key,ttl,parse,env){
 export default {async fetch(request,env,ctx){
   const path=new URL(request.url).pathname;
   if(path in assets) return new Response((path==='/live.js'?browserTraceConfig(env):'')+assets[path],{headers:{'Content-Type':path.endsWith('.js')?'text/javascript; charset=utf-8':'text/html; charset=utf-8'}});
-  if(path==='/api/qa' && request.method==='GET')return qaStatus(env);
+  if(path==='/api/qa' && request.method==='GET')return qaStatus(env,new URL(request.url).searchParams.get('receipts')==='1');
   if(path==='/api/telemetry/forecast' && request.method==='POST'){
     const origin=request.headers.get('Origin');
     const ownOrigin=new URL(request.url).origin;
@@ -100,7 +100,8 @@ export default {async fetch(request,env,ctx){
    if(!/^[a-zA-Z0-9]{0,12}$/.test(after))return Response.json({error:'Invalid cursor'},{status:400});
    try{
     const events=[],start=Date.now();
-    const result=await sweep(env?.BUCKET,after,env,events);
+    const liveOnly=new URL(request.url).searchParams.get('live')==='1';
+    const result=await sweep(env?.BUCKET,after,env,events,liveOnly);
     const summary=result.results.reduce((counts,row)=>(counts[row.status]=(counts[row.status]||0)+1,counts),{});
     // A collector problem must not turn a successful archival operation into a failure.
     let telemetry;

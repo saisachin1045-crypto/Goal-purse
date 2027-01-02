@@ -1,0 +1,13 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+const src=fs.readFileSync('content/live.js','utf8');
+const ctx={};vm.createContext(ctx);vm.runInContext(src.slice(src.indexOf('function matchSummary('),src.indexOf('function matchExtras(')),ctx);
+const summary=m=>JSON.parse(JSON.stringify(ctx.matchSummary(m)));
+assert.deepEqual(summary({status:'upcoming',hg:0,ag:0}).map(x=>x[1]),['Not started','Not started','Not started']);
+assert.deepEqual(summary({status:'live',stage:'First half',hg:0,ag:0}).map(x=>x[1]),['Not reached yet','Not started','0 – 0']);
+assert.deepEqual(summary({status:'live',stage:'Half-time',hg:1,ag:0}).map(x=>x[1]),['1 – 0','Not started','1 – 0']);
+assert.deepEqual(summary({status:'finished',stage:'Finished',hg:3,ag:1,breakHome:1,breakAway:1}).map(x=>x[1]),['1 – 1','2 – 0','3 – 1']);
+assert.equal(summary({status:'finished',stage:'Finished',hg:0,ag:0,breakHome:1,breakAway:0})[1][1],'Not reported');
+assert.equal(summary({status:'live',stage:'Second half',hg:null,ag:null})[2][1],'Not reported');
+console.log('Match summary tests passed: scheduled, first half, half-time, final, missing and inconsistent scores');
