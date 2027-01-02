@@ -163,3 +163,19 @@ test('An audit completes interrupted learning writes after the final is already 
  assert.ok(!h.db.has('open/Match001'));
  assert.deepEqual(await h.request(path),result);
 });
+
+test('Disagreeing duplicate half-time scores do not change the regulation grade',async()=>{
+ const first=row(3,3,0,'¬BC÷2¬BD÷0'),second=row(3,3,0,'¬BC÷1¬BD÷0');
+ for(const feed of [first+'~'+second,second+'~'+first,first+'~'+second+'~'+first]){
+  const h=harness();
+  await h.request();
+  h.set(feed,110);
+  const batch=await h.request();
+  assert.equal(batch.results.length,1);
+  assert.equal(batch.results[0].status,'graded');
+  const settled=await h.request('/api/audit/Match001');
+  assert.deepEqual(settled.final,[3,0]);
+  assert.deepEqual(settled.breakScore,[null,null]);
+  assert.equal(settled.breakSource,null);
+ }
+});

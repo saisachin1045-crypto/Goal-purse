@@ -381,6 +381,11 @@ function uniqueFixtures(matches){
   if(!prior)ids.set(m.id,m);
   else if(['homeId','awayId','start','stage','status','hg','ag'].some(k=>m[k]!==prior[k]))
    ids.set(m.id,{...prior,conflict:true});
+  else if(prior.breakSource&&m.breakSource&&
+          ['breakHome','breakAway'].some(k=>m[k]!==prior[k])){
+   // Both rows agree on regulation but disagree on the period split.
+   ids.set(m.id,{...prior,breakHome:null,breakAway:null,breakSource:null,second:null});
+  }
  }
  return [...ids.values()];
 }
